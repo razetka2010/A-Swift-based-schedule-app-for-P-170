@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 // MARK: - Main App
 
@@ -545,6 +546,8 @@ struct SubjectNotesView: View {
 
 struct NoteDetailView: View {
     @Environment(\.locale) private var locale
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var contentHeight: CGFloat = 1
     let note: StudyNote
 
     var body: some View {
@@ -560,9 +563,12 @@ struct NoteDetailView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-                Text(note.content.htmlToPlainText)
-                    .font(.body)
-                    .textSelection(.enabled)
+                NoteHTMLView(
+                    html: note.content,
+                    isDark: colorScheme == .dark,
+                    height: $contentHeight
+                )
+                .frame(height: contentHeight)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -570,6 +576,117 @@ struct NoteDetailView: View {
         .background(Color.appBackground)
         .navigationTitle(note.subject)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct NoteHTMLView: UIViewRepresentable {
+    let html: String
+    let isDark: Bool
+    @Binding var height: CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(height: $height)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        let preferences = WKWebpagePreferences()
+        preferences.allowsContentJavaScript = false
+        configuration.defaultWebpagePreferences = preferences
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.navigationDelegate = context.coordinator
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.height = $height
+        let document = Self.document(for: html, isDark: isDark)
+        guard context.coordinator.lastDocument != document else { return }
+        context.coordinator.lastDocument = document
+        webView.loadHTMLString(document, baseURL: nil)
+    }
+
+    private static func document(for html: String, isDark: Bool) -> String {
+        let textColor = isDark ? "#f2f2f7" : "#1c1c1e"
+        let mutedColor = isDark ? "#aeaeb2" : "#636366"
+        let borderColor = isDark ? "#48484a" : "#c6c6c8"
+        return """
+        <!doctype html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+          <style>
+            :root { color-scheme: \(isDark ? "dark" : "light"); }
+            html, body { margin: 0; padding: 0; background: transparent; }
+            body {
+              color: \(textColor);
+              font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+              font-size: 17px;
+              line-height: 1.5;
+              overflow-wrap: anywhere;
+            }
+            p { margin: 0 0 12px; }
+            h1, h2, h3, h4 { line-height: 1.25; margin: 18px 0 8px; }
+            ul, ol { padding-left: 24px; }
+            table {
+              display: block;
+              max-width: 100%;
+              overflow-x: auto;
+              border-collapse: collapse;
+              margin: 12px 0;
+            }
+            th, td {
+              border: 1px solid \(borderColor);
+              padding: 7px 10px;
+              text-align: left;
+              vertical-align: top;
+            }
+            th { font-weight: 600; }
+            img, svg, video { max-width: 100%; height: auto; }
+            figure { margin: 12px 0; }
+            figcaption, small { color: \(mutedColor); }
+            pre {
+              max-width: 100%;
+              overflow-x: auto;
+              white-space: pre-wrap;
+              background: \(isDark ? "#2c2c2e" : "#f2f2f7");
+              padding: 10px;
+              border-radius: 8px;
+            }
+            blockquote {
+              margin: 12px 0;
+              padding-left: 12px;
+              border-left: 3px solid \(borderColor);
+              color: \(mutedColor);
+            }
+          </style>
+        </head>
+        <body>\(html)</body>
+        </html>
+        """
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var height: Binding<CGFloat>
+        var lastDocument: String?
+
+        init(height: Binding<CGFloat>) {
+            self.height = height
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript("document.documentElement.scrollHeight") { [weak self] value, _ in
+                guard let measuredHeight = value as? NSNumber, let self else { return }
+                DispatchQueue.main.async {
+                    self.height.wrappedValue = max(1, ceil(CGFloat(measuredHeight.doubleValue)))
+                }
+            }
+        }
     }
 }
 
