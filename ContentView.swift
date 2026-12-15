@@ -41,6 +41,11 @@ extension Color {
     static let appCard = Color(uiColor: .secondarySystemGroupedBackground)
 }
 
+private extension String {
+    /// «вторник, 15 декабря» → «Вторник, 15 декабря»
+    var capitalizedFirstLetter: String { prefix(1).uppercased() + dropFirst() }
+}
+
 // MARK: - Shared components
 
 struct ErrorCard: View {
@@ -52,7 +57,7 @@ struct ErrorCard: View {
             Image(systemName: "wifi.exclamationmark")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
-            Text(message)
+            Text(LocalizedStringKey(message))
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
@@ -70,7 +75,7 @@ struct MaintenanceBanner: View {
     let text: String
 
     var body: some View {
-        Label(text, systemImage: "wrench.and.screwdriver")
+        Label(LocalizedStringKey(text), systemImage: "wrench.and.screwdriver")
             .font(.subheadline)
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -80,7 +85,7 @@ struct MaintenanceBanner: View {
 }
 
 struct EmptyCard: View {
-    let text: String
+    let text: LocalizedStringKey
 
     var body: some View {
         Text(text)
@@ -100,6 +105,7 @@ struct HomeView: View {
     @Environment(\.locale) private var locale
     private let group = AppConfig.group
     @State private var maintenance: MaintenanceSettings?
+    @Environment(\.scenePhase) private var scenePhase
 
     private var todayLessons: [Lesson] { schedule.lessons(on: Date()) }
 
@@ -118,7 +124,12 @@ struct HomeView: View {
                     } else if schedule.isLoading && schedule.lessonsByDate.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                     } else {
-                        nextLesson
+                        if let message = schedule.errorMessage {
+                            MaintenanceBanner(text: message)
+                        }
+                        TimelineView(.everyMinute) { context in
+                            nextLesson(now: context.date)
+                        }
                         todaySection
                     }
                 }
@@ -126,17 +137,24 @@ struct HomeView: View {
             }
             .background(Color.appBackground)
             .toolbar(.hidden, for: .navigationBar)
-            .refreshable { await schedule.refresh(group: group) }
-            .task(id: group) {
-                await schedule.refresh(group: group)
-                maintenance = try? await APIService.shared.fetchMaintenance()
+            .refreshable { await reload() }
+            .task(id: group) { await reload() }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { Task { await reload() } }
             }
+        }
+    }
+
+    private func reload() async {
+        await schedule.refresh(group: group)
+        if let settings = try? await APIService.shared.fetchMaintenance() {
+            maintenance = settings
         }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(Date.now.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalized)
+            Text(Date.now.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalizedFirstLetter)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text("Привет! 👋")
@@ -147,16 +165,16 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private var nextLesson: some View {
-        if let lesson = schedule.upcomingLesson() {
-            NextLessonCard(lesson: lesson)
+    private func nextLesson(now: Date) -> some View {
+        if let lesson = schedule.upcomingLesson(now: now) {
+            NextLessonCard(lesson: lesson, now: now)
         } else {
             EmptyCard(text: "Ближайших занятий в расписании нет")
         }
     }
 
     private var todaySection: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Сегодня").font(.title2.bold())
                 Spacer()
@@ -186,15 +204,16 @@ struct HomeView: View {
 struct NextLessonCard: View {
     @Environment(\.locale) private var locale
     let lesson: Lesson
+    let now: Date
 
     private var isOngoing: Bool {
         guard let interval = lesson.interval else { return false }
-        return interval.start <= Date() && Date() < interval.end
+        return interval.start <= now && now < interval.end
     }
 
     private var dayLabel: String? {
         guard let date = lesson.date, !Calendar.current.isDateInToday(date) else { return nil }
-        return date.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalized
+        return date.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalizedFirstLetter
     }
 
     var body: some View {
@@ -230,7 +249,7 @@ struct NextLessonCard: View {
                     .foregroundStyle(.white.opacity(0.9))
             }
 
-            if let interval = lesson.interval, interval.start > Date() {
+            if let interval = lesson.interval, interval.start > now {
                 (Text("Начало через ") + Text(durationText(until: interval.start)))
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)
@@ -249,7 +268,7 @@ struct NextLessonCard: View {
     }
 
     private func durationText(until date: Date) -> String {
-        let totalMinutes = max(0, Int(date.timeIntervalSinceNow / 60))
+        let totalMinutes = max(0, Int((date.timeIntervalSince(now) / 60).rounded(.up)))
         let hours = totalMinutes / 60
         let minutes = totalMinutes % 60
         let isRussian = locale.language.languageCode?.identifier == "ru"
@@ -258,9 +277,9 @@ struct NextLessonCard: View {
             return isRussian ? "\(minutes) мин" : "\(minutes) min"
         }
         if minutes == 0 {
-            return isRussian ? "\(hours) ч" : "\(hours) hrs"
+            return isRussian ? "\(hours) ч" : "\(hours) h"
         }
-        return isRussian ? "\(hours) ч, \(minutes) мин" : "\(hours) hrs, \(minutes) min"
+        return isRussian ? "\(hours) ч, \(minutes) мин" : "\(hours) h \(minutes) min"
     }
 }
 
@@ -363,15 +382,17 @@ struct ScheduleView: View {
 
     private var weekHeader: some View {
         HStack {
-            Button { schedule.shiftWeek(by: -1) } label: { Image(systemName: "chevron.left") }
-            Spacer()
-            VStack(spacing: 2) {
-                Text(weekRangeText).font(.headline)
-                Button("Сегодня") { schedule.goToToday() }
-                    .font(.caption)
+            Button { schedule.shiftWeek(by: -1) } label: {
+                Image(systemName: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle())
             }
+            .accessibilityLabel(Text("Предыдущая неделя"))
             Spacer()
-            Button { schedule.shiftWeek(by: 1) } label: { Image(systemName: "chevron.right") }
+            Text(weekRangeText).font(.headline)
+            Spacer()
+            Button { schedule.shiftWeek(by: 1) } label: {
+                Image(systemName: "chevron.right").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text("Следующая неделя"))
         }
     }
 
@@ -393,6 +414,9 @@ struct ScheduleView: View {
                     VStack(spacing: 8) {
                         Text(dayName(for: day)).font(.caption.bold())
                         Text("\(schedule.calendar.component(.day, from: day))").font(.headline)
+                        Circle()
+                            .frame(width: 5, height: 5)
+                            .opacity(schedule.lessons(on: day).isEmpty ? 0 : 1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
@@ -406,7 +430,7 @@ struct ScheduleView: View {
     }
 
     private var selectedDayTitle: String {
-        schedule.selectedDate.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalized
+        schedule.selectedDate.formatted(.dateTime.locale(locale).weekday(.wide).day().month(.wide)).capitalizedFirstLetter
     }
 
     private func dayName(for day: Date) -> String {
@@ -421,7 +445,7 @@ struct ScheduleView: View {
         } else if schedule.isLoading && lessons.isEmpty {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 20)
         } else if lessons.isEmpty {
-            EmptyCard(text: schedule.serverNote ?? "В этот день занятий нет")
+            EmptyCard(text: schedule.serverNote.map { LocalizedStringKey($0) } ?? "В этот день занятий нет")
         } else {
             LessonList(lessons: lessons)
         }
@@ -492,7 +516,7 @@ struct SubjectNotesView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(note.author).font(.headline)
+                            Text(note.author == "Без имени" ? String(localized: "Без имени", locale: locale) : note.author).font(.headline)
                             Spacer()
                             if let date = note.date {
                                 Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(locale)))
@@ -512,7 +536,14 @@ struct SubjectNotesView: View {
                 }
             }
 
-            if vm.hasMore {
+            if let message = vm.errorMessage, !vm.notes.isEmpty {
+                ErrorCard(message: message) {
+                    Task {
+                        if vm.hasMore { await vm.loadMore() } else { await vm.reload(search: search) }
+                    }
+                }
+                .listRowBackground(Color.clear)
+            } else if vm.hasMore {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
         }
@@ -721,7 +752,7 @@ struct NewNoteView: View {
                     Text("После публикации студент не может изменить или удалить конспект — это может только администратор.")
                 }
                 if let errorMessage {
-                    Section { Text(errorMessage).foregroundStyle(.red) }
+                    Section { Text(LocalizedStringKey(errorMessage)).foregroundStyle(.red) }
                 }
             }
             .navigationTitle("Новый конспект")
@@ -771,6 +802,14 @@ struct ProfileView: View {
                             .font(.title3.weight(.semibold))
                     }
                     .padding(.vertical, 10)
+                }
+
+                Section {
+                    NavigationLink {
+                        GamesView()
+                    } label: {
+                        Label("Игры", systemImage: "gamecontroller.fill")
+                    }
                 }
 
                 Section("Настройки") {
@@ -838,7 +877,7 @@ struct AppearanceSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func appearanceOption(_ title: String, value: String, symbol: String) -> some View {
+    private func appearanceOption(_ title: LocalizedStringKey, value: String, symbol: String) -> some View {
         Button {
             appAppearance = value
         } label: {
