@@ -4,13 +4,48 @@ import Combine
 
 // MARK: - Общее
 
-private enum Haptics {
+enum Haptics {
     static func tap(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
         UIImpactFeedbackGenerator(style: style).impactOccurred()
     }
 
     static func notify(_ type: UINotificationFeedbackGenerator.FeedbackType) {
         UINotificationFeedbackGenerator().notificationOccurred(type)
+    }
+}
+
+private final class SwipeBackView: UIView {
+    private weak var navigationController: UINavigationController?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            var responder: UIResponder? = self
+            while let next = responder?.next {
+                if let controller = next as? UIViewController {
+                    navigationController = controller.navigationController
+                    break
+                }
+                responder = next
+            }
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = false
+        } else {
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+        }
+    }
+}
+
+private struct SwipeBackDisabler: UIViewRepresentable {
+    func makeUIView(context: Context) -> SwipeBackView {
+        SwipeBackView(frame: .zero)
+    }
+
+    func updateUIView(_ uiView: SwipeBackView, context: Context) {}
+}
+
+extension View {
+    func disableSwipeBack() -> some View {
+        background(SwipeBackDisabler())
     }
 }
 
@@ -21,7 +56,7 @@ private func swipeDirection(_ translation: CGSize) -> (horizontal: Bool, positiv
     return (false, translation.height > 0)
 }
 
-private struct GameChip: View {
+struct GameChip: View {
     let title: String
     let value: String
     var onDark = false
@@ -51,6 +86,7 @@ private struct GameChip: View {
 struct GamesView: View {
     @AppStorage("best2048") private var best2048 = 0
     @AppStorage("bestSnake") private var bestSnake = 0
+    @AppStorage("bestTetris") private var bestTetris = 0
 
     var body: some View {
         ScrollView {
@@ -80,6 +116,24 @@ struct GamesView: View {
                         emoji: "🐍",
                         colors: [Color(red: 0.2, green: 0.7, blue: 0.45), Color(red: 0.05, green: 0.4, blue: 0.4)],
                         detail: bestSnake > 0 ? "Рекорд: \(bestSnake)" : nil
+                    )
+                }
+                NavigationLink { TetrisView() } label: {
+                    GameCard(
+                        title: "Тетрис",
+                        subtitle: "Собирай линии и набирай очки",
+                        emoji: "🧱",
+                        colors: [Color(red: 0.24, green: 0.48, blue: 0.93), Color(red: 0.33, green: 0.28, blue: 0.78)],
+                        detail: bestTetris > 0 ? "Рекорд: \(bestTetris)" : nil
+                    )
+                }
+                NavigationLink { AllLeaderboardsView() } label: {
+                    GameCard(
+                        title: "Лидеры",
+                        subtitle: "Рекорды игроков во всех играх",
+                        emoji: "🏆",
+                        colors: [Color(red: 0.47, green: 0.34, blue: 0.71), Color(red: 0.32, green: 0.22, blue: 0.55)],
+                        detail: nil
                     )
                 }
             }
@@ -268,7 +322,9 @@ final class Game2048Model: ObservableObject {
 
 struct Game2048View: View {
     @StateObject private var model = Game2048Model()
+    @StateObject private var leaderboard = LeaderboardService.shared
     @AppStorage("best2048") private var best = 0
+    @AppStorage("leaderboardNickname") private var nickname = ""
 
     var body: some View {
         VStack(spacing: 20) {
@@ -311,7 +367,20 @@ struct Game2048View: View {
             }
         )
         .onChange(of: model.score) { newValue in
-            if newValue > best { best = newValue }
+            if newValue > best {
+                best = newValue
+                if !nickname.isEmpty {
+                    let name = nickname
+                    Task {
+                        try? await leaderboard.submit(
+                            game: "2048",
+                            nickname: name,
+                            score: newValue,
+                            isNewRecord: true
+                        )
+                    }
+                }
+            }
         }
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
@@ -323,6 +392,7 @@ struct Game2048View: View {
                 }
             }
         }
+        .disableSwipeBack()
         .navigationTitle("2048")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -521,7 +591,9 @@ final class SnakeModel: ObservableObject {
 
 struct SnakeView: View {
     @StateObject private var model = SnakeModel()
+    @StateObject private var leaderboard = LeaderboardService.shared
     @AppStorage("bestSnake") private var best = 0
+    @AppStorage("leaderboardNickname") private var nickname = ""
 
     var body: some View {
         ZStack {
@@ -565,7 +637,20 @@ struct SnakeView: View {
             }
         }
         .onChange(of: model.score) { newValue in
-            if newValue > best { best = newValue }
+            if newValue > best {
+                best = newValue
+                if !nickname.isEmpty {
+                    let name = nickname
+                    Task {
+                        try? await leaderboard.submit(
+                            game: "snake",
+                            nickname: name,
+                            score: newValue,
+                            isNewRecord: true
+                        )
+                    }
+                }
+            }
         }
         .toolbar(.hidden, for: .tabBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
@@ -574,6 +659,7 @@ struct SnakeView: View {
                 Button { model.reset() } label: { Image(systemName: "arrow.counterclockwise") }
             }
         }
+        .disableSwipeBack()
         .navigationTitle("Змейка")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -997,6 +1083,9 @@ private struct MahjongTileView: View {
 
 struct MahjongView: View {
     @StateObject private var model = MahjongModel()
+    @StateObject private var leaderboard = LeaderboardService.shared
+    @AppStorage("mahjongWins") private var mahjongWins = 0
+    @AppStorage("leaderboardNickname") private var nickname = ""
 
     var body: some View {
         ZStack {
@@ -1053,6 +1142,23 @@ struct MahjongView: View {
         }
         .animation(.spring(response: 0.45, dampingFraction: 0.8), value: model.isWon)
         .animation(.spring(response: 0.45, dampingFraction: 0.8), value: model.hasMoves)
+        .onChange(of: model.isWon) { won in
+            if won {
+                mahjongWins += 1
+                if !nickname.isEmpty {
+                    let name = nickname
+                    let wins = mahjongWins
+                    Task {
+                        try? await leaderboard.submit(
+                            game: "mahjong",
+                            nickname: name,
+                            score: wins,
+                            isNewRecord: true
+                        )
+                    }
+                }
+            }
+        }
         .toolbar(.hidden, for: .tabBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar {
@@ -1064,6 +1170,7 @@ struct MahjongView: View {
                 Button { model.newGame() } label: { Image(systemName: "arrow.counterclockwise") }
             }
         }
+        .disableSwipeBack()
         .navigationTitle("Маджонг")
         .navigationBarTitleDisplayMode(.inline)
     }

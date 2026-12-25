@@ -127,4 +127,22 @@ final class APIService {
         )
         return try await send(CreateNoteResponse.self, path: "api/notes", method: "POST", body: body).note
     }
+
+    func adminLogin(password: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["password": password])
+        let _: AdminSessionResponse = try await send(AdminSessionResponse.self, path: "api/admin-session", method: "POST", body: body)
+    }
+
+    func adminSetScore(game: String, uid: String, score: Int) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["game": game, "uid": uid, "score": score])
+        let _: AdminActionResponse = try await send(AdminActionResponse.self, path: "api/admin-settings", query: [URLQueryItem(name: "resource", value: "leaderboard")], method: "PATCH", body: body)
+    }
+
+    func adminDeleteScore(game: String, uid: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["game": game, "uid": uid])
+        let _: AdminActionResponse = try await send(AdminActionResponse.self, path: "api/admin-settings", query: [URLQueryItem(name: "resource", value: "leaderboard")], method: "DELETE", body: body)
+    }
 }
+
+private struct AdminSessionResponse: Decodable { let authenticated: Bool }
+private struct AdminActionResponse: Decodable { let ok: Bool }
