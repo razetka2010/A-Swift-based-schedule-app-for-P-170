@@ -33,7 +33,12 @@ final class LeaderboardService: ObservableObject {
         set { userDefaults.set(newValue, forKey: "firebaseLeaderboardRefreshToken") }
     }
 
-    func submit(game: String = "tetris", nickname: String, score: Int) async throws {
+    func submit(
+        game: String = "tetris",
+        nickname: String,
+        score: Int,
+        isNewRecord: Bool = false
+    ) async throws {
         let nickname = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ["2048", "snake", "mahjong", "tetris"].contains(game) else {
             throw leaderboardError("Неизвестная игра")
@@ -46,6 +51,17 @@ final class LeaderboardService: ObservableObject {
         }
 
         let uid = try await ensureAuthenticated()
+        if isNewRecord {
+            clearDeleted(game: game, uid: uid)
+            try await clearServerDeleted(game: game, uid: uid)
+        } else {
+            guard !isDeleted(game: game, uid: uid) else { return }
+            let serverDeleted = await isServerDeleted(game: game, uid: uid)
+            guard !serverDeleted else {
+                markDeleted(game: game, uid: uid)
+                return
+            }
+        }
         let documentName = "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/scores/\(uid)"
         let documentURL = URL(string: "https://firestore.googleapis.com/v1/\(documentName)")!
         var request = try await authorizedRequest(url: documentURL, method: "GET")
@@ -110,6 +126,139 @@ final class LeaderboardService: ObservableObject {
         }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw firebaseError(data: responseData, response: response, fallback: "Не удалось сохранить рекорд")
+        }
+    }
+
+    func reset(entry: LeaderboardEntry, game: String) async throws {
+        try await setScore(entry: entry, game: game, score: 0)
+        markDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+    }
+
+    func setScore(entry: LeaderboardEntry, game: String, score: Int) async throws {
+        guard ["2048", "snake", "mahjong", "tetris"].contains(game) else {
+            throw leaderboardError("Неизвестная игра")
+        }
+        guard (0...2_147_483_647).contains(score) else { throw leaderboardError("Некорректный счёт") }
+        let path = entry.id.hasPrefix("projects/") ? entry.id : "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/scores/\(entry.id)"
+        guard let url = URL(string: "https://firestore.googleapis.com/v1/\(path)") else {
+            throw leaderboardError("Неверный адрес записи")
+        }
+        var request = try await authorizedRequest(url: url, method: "PATCH")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["fields": ["score": ["integerValue": String(score)]]])
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "updateMask.fieldPaths", value: "score")]
+        request.url = components.url
+        var (data, response) = try await perform(request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 401,
+           let refreshed = try? await refreshAccessToken(), refreshed {
+            request = try await authorizedRequest(url: components.url!, method: "PATCH")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["fields": ["score": ["integerValue": String(score)]]])
+            (data, response) = try await perform(request)
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw firebaseError(data: data, response: response, fallback: "Не удалось обнулить пользователя")
+        }
+        if score == 0 {
+            markDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+            try? await markServerDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+        } else {
+            clearDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+            try? await clearServerDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+        }
+    }
+
+    func deleteEntry(_ entry: LeaderboardEntry, game: String) async throws {
+        guard ["2048", "snake", "mahjong", "tetris"].contains(game) else {
+            throw leaderboardError("Неизвестная игра")
+        }
+        let documentName = entry.id.hasPrefix("projects/")
+            ? entry.id
+            : "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/scores/\(entry.id)"
+        let commitURL = URL(string: "https://firestore.googleapis.com/v1/projects/\(projectId)/databases/(default)/documents:commit")!
+        let body: [String: Any] = [
+            "writes": [[
+                "delete": documentName
+            ]]
+        ]
+        var request = try await authorizedRequest(url: commitURL, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        var (data, response) = try await perform(request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 401,
+           let refreshed = try? await refreshAccessToken(), refreshed {
+            request = try await authorizedRequest(url: commitURL, method: "POST")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            (data, response) = try await perform(request)
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw firebaseError(data: data, response: response, fallback: "Не удалось удалить запись")
+        }
+        markDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+        try? await markServerDeleted(game: game, uid: entry.id.components(separatedBy: "/").last ?? entry.id)
+    }
+
+    private func deletionKey(game: String, uid: String) -> String {
+        "deletedLeaderboard:\(game):\(uid)"
+    }
+
+    private func isDeleted(game: String, uid: String) -> Bool {
+        userDefaults.bool(forKey: deletionKey(game: game, uid: uid))
+    }
+
+    private func markDeleted(game: String, uid: String) {
+        userDefaults.set(true, forKey: deletionKey(game: game, uid: uid))
+    }
+
+    private func clearDeleted(game: String, uid: String) {
+        userDefaults.removeObject(forKey: deletionKey(game: game, uid: uid))
+    }
+
+    private func isServerDeleted(game: String, uid: String) async -> Bool {
+        let name = "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/deletedScores/\(uid)"
+        guard let url = URL(string: "https://firestore.googleapis.com/v1/\(name)") else { return false }
+        do {
+            let request = try await authorizedRequest(url: url, method: "GET")
+            let (data, response) = try await perform(request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                return data != nil
+            }
+        } catch {}
+        return false
+    }
+
+    private func markServerDeleted(game: String, uid: String) async throws {
+        let name = "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/deletedScores/\(uid)"
+        guard let url = URL(string: "https://firestore.googleapis.com/v1/\(name)") else {
+            throw leaderboardError("Неверный адрес метки удаления")
+        }
+        var request = try await authorizedRequest(url: url, method: "PATCH")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "fields": [
+                "uid": ["stringValue": uid],
+                "game": ["stringValue": game]
+            ]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await perform(request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw firebaseError(data: data, response: response, fallback: "Не удалось сохранить метку удаления")
+        }
+    }
+
+    private func clearServerDeleted(game: String, uid: String) async throws {
+        let name = "projects/\(projectId)/databases/(default)/documents/leaderboards/\(game)/deletedScores/\(uid)"
+        guard let url = URL(string: "https://firestore.googleapis.com/v1/\(name)") else {
+            throw leaderboardError("Неверный адрес метки удаления")
+        }
+        var request = try await authorizedRequest(url: url, method: "DELETE")
+        let (data, response) = try await perform(request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 404 { return }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw firebaseError(data: data, response: response, fallback: "Не удалось снять метку удаления")
         }
     }
 
@@ -267,6 +416,62 @@ final class LeaderboardService: ObservableObject {
     }
 }
 
+private struct LeaderboardActionButton: View {
+    let icon: String
+    let title: String
+    let value: String
+    let actionTitle: String
+    let action: () -> Void
+    var isActive = false
+    var isDestructive = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(isActive ? Color.white : Color.accentColor)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        (isActive ? Color.accentColor : Color.accentColor.opacity(0.12)),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(value)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDestructive ? Color.red : Color.primary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(actionTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isDestructive ? Color.red : Color.accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        (isDestructive ? Color.red.opacity(0.10) : Color.accentColor.opacity(0.12)),
+                        in: Capsule()
+                    )
+            }
+            .frame(maxWidth: .infinity)
+            .padding(12)
+            .background(Color.appCard)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct AllLeaderboardsView: View {
     @StateObject private var leaderboard = LeaderboardService.shared
     @AppStorage("leaderboardNickname") private var nickname = ""
@@ -280,6 +485,13 @@ struct AllLeaderboardsView: View {
     @State private var showNickname = false
     @State private var nicknameError: String?
     @State private var syncError: String?
+    @State private var playerToReset: LeaderboardEntry?
+    @State private var playerToEdit: LeaderboardEntry?
+    @State private var scoreInput = ""
+    @State private var showAdminLogin = false
+    @State private var adminPassword = ""
+    @State private var isAdmin = false
+    @State private var playerToDelete: LeaderboardEntry?
 
     private let games: [(key: String, title: String)] = [
         ("2048", "2048"),
@@ -290,14 +502,33 @@ struct AllLeaderboardsView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Button {
-                nicknameInput = nickname
-                nicknameError = nil
-                showNickname = true
-            } label: {
-                Text("Никнейм: \(nickname.isEmpty ? "—" : nickname) · Изменить")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            LeaderboardActionButton(
+                icon: "person.crop.circle.fill",
+                title: "Никнейм",
+                value: nickname.isEmpty ? "Не задан" : nickname,
+                actionTitle: "Изменить",
+                action: {
+                    nicknameInput = nickname
+                    nicknameError = nil
+                    showNickname = true
+                }
+            )
+
+            LeaderboardActionButton(
+                icon: isAdmin ? "checkmark.shield.fill" : "lock.shield",
+                title: "Администратор",
+                value: isAdmin ? "Вход выполнен" : "Не авторизован",
+                actionTitle: isAdmin ? "Выйти" : "Войти",
+                action: {
+                    if isAdmin {
+                        isAdmin = false
+                    } else {
+                        showAdminLogin = true
+                    }
+                },
+                isActive: isAdmin,
+                isDestructive: isAdmin
+            )
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
@@ -355,6 +586,21 @@ struct AllLeaderboardsView: View {
                             Text("\(entry.score)")
                                 .font(.headline)
                         }
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            if isAdmin {
+                                Button("Изменить счёт") {
+                                    playerToEdit = entry
+                                    scoreInput = String(entry.score)
+                                }
+                                Button("Удалить из таблицы", role: .destructive) {
+                                    playerToDelete = entry
+                                }
+                                Button("Обнулить пользователя", role: .destructive) {
+                                    playerToReset = entry
+                                }
+                            }
+                        }
                         .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
                     }
                 }
@@ -375,6 +621,83 @@ struct AllLeaderboardsView: View {
         }
         .refreshable {
             await loadSelectedGame()
+        }
+        .alert("Вход администратора", isPresented: $showAdminLogin) {
+            SecureField("Пароль", text: $adminPassword)
+            Button("Войти") {
+                Task {
+                    do {
+                        try await APIService.shared.adminLogin(password: adminPassword)
+                        isAdmin = true
+                        syncError = nil
+                    } catch { syncError = error.localizedDescription }
+                    adminPassword = ""
+                }
+            }
+            Button("Отмена", role: .cancel) { adminPassword = "" }
+        }
+        .confirmationDialog("Удалить \(playerToDelete?.nickname ?? "") из таблицы \(selectedGame)?", isPresented: Binding(get: { playerToDelete != nil }, set: { if !$0 { playerToDelete = nil } }), titleVisibility: .visible) {
+            Button("Удалить запись", role: .destructive) {
+                guard let entry = playerToDelete else { return }
+                Task {
+                    do {
+                        try await APIService.shared.adminDeleteScore(
+                            game: selectedGame,
+                            uid: entry.id.components(separatedBy: "/").last ?? entry.id
+                        )
+                        await leaderboard.fetch(game: selectedGame)
+                    } catch { syncError = error.localizedDescription }
+                    playerToDelete = nil
+                }
+            }
+            Button("Отмена", role: .cancel) { playerToDelete = nil }
+        }
+        .confirmationDialog(
+            "Обнулить счёт пользователя \(playerToReset?.nickname ?? "") в игре \(selectedGame)?",
+            isPresented: Binding(get: { playerToReset != nil }, set: { if !$0 { playerToReset = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Обнулить", role: .destructive) {
+                guard let entry = playerToReset else { return }
+                Task {
+                    do {
+                        try await APIService.shared.adminSetScore(
+                            game: selectedGame,
+                            uid: entry.id.components(separatedBy: "/").last ?? entry.id,
+                            score: 0
+                        )
+                        await leaderboard.fetch(game: selectedGame)
+                    } catch {
+                        syncError = error.localizedDescription
+                    }
+                    playerToReset = nil
+                }
+            }
+            Button("Отмена", role: .cancel) { playerToReset = nil }
+        }
+        .alert("Счёт: \(playerToEdit?.nickname ?? "")", isPresented: Binding(get: { playerToEdit != nil }, set: { if !$0 { playerToEdit = nil } })) {
+            TextField("Новое значение", text: $scoreInput).keyboardType(.numberPad)
+            Button("Сохранить") {
+                guard let entry = playerToEdit, let value = Int(scoreInput) else {
+                    syncError = "Введите целое число от 0 до 2147483647"
+                    playerToEdit = nil
+                    return
+                }
+                Task {
+                    do {
+                        try await APIService.shared.adminSetScore(
+                            game: selectedGame,
+                            uid: entry.id.components(separatedBy: "/").last ?? entry.id,
+                            score: value
+                        )
+                        await leaderboard.fetch(game: selectedGame)
+                    } catch { syncError = error.localizedDescription }
+                    playerToEdit = nil
+                }
+            }
+            Button("Отмена", role: .cancel) { playerToEdit = nil }
+        } message: {
+            Text("Введите целое значение от 0 до 2147483647.")
         }
         .sheet(isPresented: $showNickname) {
             NavigationStack {

@@ -372,7 +372,12 @@ struct Game2048View: View {
                 if !nickname.isEmpty {
                     let name = nickname
                     Task {
-                        try? await leaderboard.submit(game: "2048", nickname: name, score: newValue)
+                        try? await leaderboard.submit(
+                            game: "2048",
+                            nickname: name,
+                            score: newValue,
+                            isNewRecord: true
+                        )
                     }
                 }
             }
@@ -637,7 +642,12 @@ struct SnakeView: View {
                 if !nickname.isEmpty {
                     let name = nickname
                     Task {
-                        try? await leaderboard.submit(game: "snake", nickname: name, score: newValue)
+                        try? await leaderboard.submit(
+                            game: "snake",
+                            nickname: name,
+                            score: newValue,
+                            isNewRecord: true
+                        )
                     }
                 }
             }
@@ -1139,7 +1149,12 @@ struct MahjongView: View {
                     let name = nickname
                     let wins = mahjongWins
                     Task {
-                        try? await leaderboard.submit(game: "mahjong", nickname: name, score: wins)
+                        try? await leaderboard.submit(
+                            game: "mahjong",
+                            nickname: name,
+                            score: wins,
+                            isNewRecord: true
+                        )
                     }
                 }
             }

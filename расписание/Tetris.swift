@@ -37,6 +37,8 @@ final class TetrisModel: ObservableObject {
     @Published private(set) var level = 1
     @Published private(set) var state: State = .ready
 
+    private var pieceBag: [Int] = []
+
     init() {}
 
     func reset() {
@@ -46,6 +48,7 @@ final class TetrisModel: ObservableObject {
         level = 1
         state = .ready
         piece = nil
+        pieceBag.removeAll()
     }
 
     func start() {
@@ -122,7 +125,10 @@ final class TetrisModel: ObservableObject {
     }
 
     private func spawn() {
-        let kind = Int.random(in: 0..<shapes.count)
+        if pieceBag.isEmpty {
+            pieceBag = Array(shapes.indices).shuffled()
+        }
+        let kind = pieceBag.removeFirst()
         let p = Piece(kind: kind, rotation: 0, x: 3, y: 0)
         if canPlace(p) {
             piece = p
@@ -175,6 +181,7 @@ final class TetrisModel: ObservableObject {
 }
 
 struct TetrisView: View {
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var model = TetrisModel()
     @StateObject private var leaderboard = LeaderboardService.shared
     @AppStorage("bestTetris") private var best = 0
@@ -243,7 +250,12 @@ struct TetrisView: View {
                 if !nickname.isEmpty {
                     let name = nickname
                     Task {
-                        try? await leaderboard.submit(game: "tetris", nickname: name, score: value)
+                        try? await leaderboard.submit(
+                            game: "tetris",
+                            nickname: name,
+                            score: value,
+                            isNewRecord: true
+                        )
                     }
                 }
             }
@@ -268,8 +280,15 @@ struct TetrisView: View {
             .presentationDetents([.height(220)])
         }
         .toolbar(.hidden, for: .tabBar)
+        // A horizontal drag on the board can otherwise trigger NavigationStack's
+        // interactive pop gesture and close the game before the move is handled.
+        .navigationBarBackButtonHidden(true)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { dismiss() } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Назад")
+            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button { model.reset() } label: { Image(systemName: "arrow.counterclockwise") }
             }
@@ -365,7 +384,12 @@ struct TetrisView: View {
         nickname = name
         Task {
             do {
-                try await leaderboard.submit(game: "tetris", nickname: name, score: model.score)
+                try await leaderboard.submit(
+                    game: "tetris",
+                    nickname: name,
+                    score: model.score,
+                    isNewRecord: true
+                )
                 submissionMessage = "Рекорд сохранён"
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 showNickname = false
